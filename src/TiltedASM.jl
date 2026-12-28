@@ -2,61 +2,80 @@ export TiltedASM
 export TiltedASM!
 
 """
-    TiltedASM(u, λ, Δx, Δy, T; expand=true, weight=false)
+    TiltedASM(u, λ, Δx, Δy, T; expand=true, backend=:auto)
 
-return tilted diffraction field for a rotation matrix ``T`` by the tilted ASM (see Ref. 1, 2).
-If `weight=true`, a diagonal weighting matrix is used as the Jacobian determinant (default `false`).
-In this case, the energy conservation improves, but the computational cost is high (see Ref. 3).
+return a tilted diffraction field for a rotation matrix ``T`` by the tilted ASM (see Ref. 1, 2).
+The matrix ``T`` maps source frequencies to the tilted plane. The x- and y-axes follow
+increasing column and row indices, respectively. Only waves propagating forward
+on both planes are retained. The square root of the Jacobian weights each
+spectral component, so a tilted plane wave can change amplitude.
 
 !!! note
     [Rotations.jl](https://github.com/JuliaGeometry/Rotations.jl) is helpful in generating rotation matrices.
 
 > 1. [Kyoji Matsushima, Hagen Schimmel, and Frank Wyrowski, "Fast calculation method for optical diffraction on tilted planes by use of the angular spectrum of plane waves," J. Opt. Soc. Am. A **20**, 1755-1762 (2003)](https://doi.org/10.1364/JOSAA.20.001755)
 > 2. [Kyoji Matsushima, "Formulation of the rotational transformation of wave fields and their application to digital holography," Appl. Opt. **47**, D110-D116 (2008)](https://doi.org/10.1364/AO.47.00D110)
-> 3. [James G. Pipe and Padmanabhan Menon, "Sampling density compensation in MRI: Rationale and an iterative numerical solution," Magn. Reson. Med. **41**, 179-186 (1999)](https://doi.org/10.1002/(sici)1522-2594(199901)41:1%3C179::aid-mrm25%3E3.0.co;2-v)
 """
-function TiltedASM(u, λ, Δx, Δy, T; expand=true, weight=false)
-    N   = ifelse(expand, size(u').*2, size(u')) # Note that the array is transposed for consistency with the rotation matrix
-    Δ   = [Δx, Δy]
-    ν   = fftfreq.(N, inv.(Δ))          # spatial frequencies νx, νy (DC corner) in the source plane
-    νz² = @. 1/λ^2 - ν[1]^2 - ν[2]'^2   # squared spatial frequency νz²
-    ν̂₀  = T*[0, 0, 1/λ]                 # carrier frequency in the reference plane
-    ũ   = select_region(transpose(u), new_size=N)
-    û   = fft(ifftshift(ũ))
-    i   = findall(==(true), (@view νz²[:]) .> 0)    # valid indices
-    f̂   = @view û[i]                    # spectrum data
-    ν̃   = @. [(@view ν[1][(i-1)%N[1]+1])';
-            (@view ν[2][(i-1)÷N[1]+1])';
-            √(@view νz²[i])']   # spatial frequencies in the source plane
-    ν̂   = T*ν̃ .- ν̂₀             # spatial frequencies in the reference plane
-    k̂   = (@view ν̂[1:2,:]).*Δ   # frequency node
-    k̂   = @. k̂ - floor(k̂ + 1/2) # periodic boundary [-1/2, 1/2)
-    p   = plan_nfft(k̂, N)::NFFTPlan{Float64, 2, 1}
+function TiltedASM(u, λ, Δx, Δy, T; expand=true, backend=:auto)
+    return Propagate(TiltedASM, u, λ, Δx, Δy, T; expand, backend)
+end
 
-    if weight
-        û = adjoint(p)*(f̂.*sqrt.(sdc(p, iters=10)./length(f̂)))
+function Calculate(::typeof(TiltedASM), u, λ, Δx, Δy, T; expand)
+    λ, Δx, Δy = CheckSampling(u, λ, Δx, Δy, expand)
+    T isa Union{UniformScaling{<:Real}, AbstractMatrix{<:Real}} ||
+        throw(ArgumentError("T must be a real rotation matrix or a uniform scaling"))
+    T = T isa UniformScaling ? Matrix{Float64}(T, 3, 3) : Matrix{Float64}(T)
+    size(T) == (3, 3) || throw(DimensionMismatch("Expected a 3×3 rotation matrix"))
+    all(isfinite, T) && isapprox(T'*T, I; atol=1e-6, rtol=0) && det(T) > 0 ||
+        throw(ArgumentError("T must be a proper rotation matrix"))
+
+    N   = ifelse(expand, size(u).*2, size(u))
+    ν   = Grid(u, fftfreq.(N, λ./[Δy, Δx]))                   # spatial frequencies normalized by 1/λ (DC corner)
+    νy  = ν[1]
+    νx  = ν[2]'
+    νz  = @. √(max(1 - (νx^2 + νy^2), 0))
+    ν̂z  = @. T[3,1]*νx + T[3,2]*νy + T[3,3]*νz
+    δ   = 8eps(Float64)                                       # roundoff at grazing incidence
+    W   = @. (νz > √δ) & (ν̂z > δ)                             # forward waves on both planes
+    any(W) || return ZeroField(u)
+
+    kx  = @. (T[1,1]*νx + T[1,2]*νy + T[1,3]*νz)*(Δx/λ)     # rotated frequencies including the carrier
+    ky  = @. (T[2,1]*νx + T[2,2]*νy + T[2,3]*νz)*(Δy/λ)
+    ũ   = PaddedField(u, N)
+    û   = OutputField(u, N)
+    fft!(ifftshift!(û, ũ))
+
+    if all(W)
+        kx, ky = vec(kx), vec(ky)
+        νz, ν̂z = vec(νz), vec(ν̂z)
+        û = vec(û)
     else
-        # Jacobian determinant
-        ν̂[3,:] .= @. √(1/λ^2 - ν̂[1,:]^2 - ν̂[2,:]^2)
-        j = [T[4]*T[8] - T[7]*T[5],
-            T[7]*T[2] - T[1]*T[8],
-            T[1]*T[5] - T[4]*T[2]]
-        J = .√([ν̂[1,:]./ν̂[3,:] ν̂[2,:]./ν̂[3,:] ones(eltype(ν̂), length(f̂), 1)]*j)
-        û = adjoint(p)*(f̂.*J./length(f̂))
+        kx, ky = kx[W], ky[W]
+        νz, ν̂z = νz[W], ν̂z[W]
+        û = û[W]
     end
 
-    # superposition of carrier wave (positive directions of the coordinates are right and up)
-    f = select_region(transpose(û), new_size=size(u))
-    r = fftshift.(fftfreq.(size(u), size(u).*[Δy, -Δx]))
+    all(isfinite, kx) && all(isfinite, ky) ||
+        throw(ArgumentError("Rotated frequencies must be finite"))
 
-    return @. f*exp(2π*im*(ν̂₀[2]*r[1] + ν̂₀[1]*r[2]'))
+    @. kx = 2π*(kx - round(kx))                               # FINUFFT nodes in radians
+    @. ky = 2π*(ky - round(ky))
+    s   = 1/prod(N)                                           # inverse FFT normalization
+    @. û = û*(s*√(ν̂z/νz))                                     # square root of the Jacobian
+    tol = 1e-10
+    v   = OutputField(u, size(u))
+    NUFFT1!(ky, kx, û, +1, tol, v)
+
+    return v
 end
 
 """
-    TiltedASM!(u, λ, Δx, Δy, T; expand=true, weight=false)
+    TiltedASM!(u, λ, Δx, Δy, T; expand=true, backend=:auto)
 
 Same as TiltedASM, but operates in-place on `u`, which must be an array of complex floating-point numbers.
 """
-function TiltedASM!(u, λ, Δx, Δy, T; expand=true, weight=false)
-    u[:,:] = TiltedASM(u, λ, Δx, Δy, T; expand, weight)
+function TiltedASM!(u, λ, Δx, Δy, T; expand=true, backend=:auto)
+    CheckInPlace(u)
+
+    return WriteField!(u, TiltedASM(u, λ, Δx, Δy, T; expand, backend))
 end
