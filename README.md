@@ -94,7 +94,7 @@ v = ASM(u, λ, Δx, Δy, z; expand=true, backend=:auto)
 
 `ASM` preserves the sampling pitch. For spatial frequencies $\nu_x$ and $\nu_y$, the longitudinal
 frequency is $\nu_z = \sqrt{\lambda^{-2} - \nu_x^2 - \nu_y^2}$, with a nonnegative imaginary part.
-Evanescent components decay by $\exp(-2\pi |z|\,\operatorname{Im}\nu_z)$ for either sign of `z`.
+Evanescent components decay by $\exp(-2\pi |z|\,\mathrm{Im}\nu_z)$ for either sign of `z`.
 With only propagating components, the squared field norm is conserved on the full computational
 grid. Cropping the result can reduce the norm measured inside the output window.
 
